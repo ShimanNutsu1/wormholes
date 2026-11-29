@@ -1,0 +1,143 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      zip:
+        description: "Путь к zip (пусто: все zip в репозитории)"
+        required: false
+        default: ""
+      gradle:
+        description: "Версия Gradle, если в проекте нет gradlew"
+        required: false
+        default: "8.8"
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: List zips to build
+        id: list
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -e
+          all=$(git ls-files -z -- '*.zip' '*.ZIP' | tr '\0' '\n' | sed '/^$/d')
+          if [ -n "$INPUT_ZIP" ]; then
+            list="$INPUT_ZIP"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # push: только zip, которые изменились (или добавлены) в этом пуше
+            list=$(git diff --name-only --diff-filter=AMR "$BEFORE" "$GITHUB_SHA" | grep -iE '\.zip$' || true)
+          else
+            list="$all"
+          fi
+          # если в пуше zip не менялись (правили только workflow), собираем все
+          [ -z "$list" ] && list="$all"
+          if [ -z "$list" ]; then
+            echo "В репозитории нет ни одного .zip"; exit 1
+          fi
+          matrix=$(printf '%s\n' "$list" | jq -R -s -c '
+            split("\n") | map(select(length > 0))
+            | map({zip: ., name: (sub("\\.[zZ][iI][pP]$"; "") | gsub("[^A-Za-z0-9._-]+"; "-"))})
+            | {include: .}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "count=$(echo "$matrix" | jq '.include | length')" >> "$GITHUB_OUTPUT"
+          echo "Будут собраны:"; echo "$matrix" | jq -r '.include[].zip'
+
+  build:
+    needs: find
+    if: needs.find.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.find.outputs.matrix) }}
+    name: build (${{ matrix.zip }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack mod
+        env:
+          ZIP: ${{ matrix.zip }}
+        run: |
+          set -e
+          rm -rf unpacked && mkdir unpacked
+          unzip -q -o "$ZIP" -d unpacked -x '__MACOSX/*' '*/.DS_Store'
+
+      - name: Find project dir and Java version
+        id: proj
+        run: |
+          set -e
+          # самый мелкий build.gradle / build.gradle.kts (корень проекта)
+          f=$(find unpacked \( -name build.gradle -o -name build.gradle.kts \) -not -path '*/node_modules/*' \
+              | awk '{ n = gsub("/", "/"); print n, $0 }' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$f" ]; then
+            echo "build.gradle не найден в архиве. Содержимое:"
+            find unpacked -maxdepth 3
+            exit 1
+          fi
+          dir=$(dirname "$f")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Проект: $dir"
+
+          # Java по версии Minecraft (gradle.properties), по умолчанию 17
+          mc=$(grep -hE '^\s*minecraft_version\s*=' "$dir/gradle.properties" 2>/dev/null | head -n1 | sed 's/.*=\s*//; s/\r//; s/\s*$//')
+          java=17
+          if [ -n "$mc" ]; then
+            base=$(printf '%s' "$mc" | grep -oE '^[0-9]+(\.[0-9]+){1,2}' || true)
+            if [ -n "$base" ]; then
+              newest=$(printf '%s\n%s\n' "$base" "1.20.5" | sort -V | tail -n1)
+              oldest=$(printf '%s\n%s\n' "$base" "1.17" | sort -V | head -n1)
+              if [ "$newest" = "$base" ]; then java=21; fi
+              if [ "$base" != "1.17" ] && [ "$oldest" = "$base" ]; then java=8; fi
+            fi
+          fi
+          echo "java=$java" >> "$GITHUB_OUTPUT"
+          echo "Minecraft: ${mc:-не указан}, Java: $java"
+
+          if [ -x "$dir/gradlew" ] || [ -f "$dir/gradlew" ]; then
+            echo "wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.proj.outputs.java }}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ github.event.inputs.gradle || '8.8' }}
+
+      - name: Build
+        working-directory: ${{ steps.proj.outputs.dir }}
+        env:
+          WRAPPER: ${{ steps.proj.outputs.wrapper }}
+        run: |
+          if [ "$WRAPPER" = "true" ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew build --no-daemon
+          else
+            gradle build --no-daemon
+          fi
+
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            ${{ steps.proj.outputs.dir }}/**/build/libs/*.jar
+            !${{ steps.proj.outputs.dir }}/**/build/libs/*-sources.jar
+            !${{ steps.proj.outputs.dir }}/**/build/libs/*-dev.jar
+            !${{ steps.proj.outputs.dir }}/**/build/libs/*-javadoc.jar
