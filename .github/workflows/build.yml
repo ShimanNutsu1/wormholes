@@ -101,10 +101,20 @@ jobs:
               if [ "$base" != "1.17" ] && [ "$oldest" = "$base" ]; then java=8; fi
             fi
           fi
-          echo "java=$java" >> "$GITHUB_OUTPUT"
-          echo "Minecraft: ${mc:-не указан}, Java: $java"
 
-          if [ -x "$dir/gradlew" ] || [ -f "$dir/gradlew" ]; then
+          # Loom (плагин Fabric) с версии 1.18 сам работает только на Java 25,
+          # даже если мод собирается под Java 21
+          loom=$(grep -hE '^\s*loom_version\s*=' "$dir/gradle.properties" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
+          if [ -z "$loom" ]; then
+            loom=$(grep -hE 'fabric-loom' "$f" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)
+          fi
+          if [ -n "$loom" ] && [ "$(printf '%s\n%s\n' "$loom" "1.18" | sort -V | tail -n1)" = "$loom" ]; then
+            java=25
+          fi
+          echo "java=$java" >> "$GITHUB_OUTPUT"
+          echo "Minecraft: ${mc:-не указан}, Loom: ${loom:-не указан}, Java: $java"
+
+          if [ -f "$dir/gradlew" ] && [ -f "$dir/gradle/wrapper/gradle-wrapper.jar" ]; then
             echo "wrapper=true" >> "$GITHUB_OUTPUT"
           else
             echo "wrapper=false" >> "$GITHUB_OUTPUT"
@@ -117,14 +127,15 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: ${{ github.event.inputs.gradle || '8.10' }}
+          # если в проекте есть свой gradlew, отдельный Gradle не нужен
+          gradle-version: ${{ steps.proj.outputs.wrapper == 'false' && (github.event.inputs.gradle || '8.10') || '' }}
 
       - name: Build
         working-directory: ${{ steps.proj.outputs.dir }}
         env:
           WRAPPER: ${{ steps.proj.outputs.wrapper }}
         run: |
-          if [ "$WRAPPER" = "true" ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+          if [ "$WRAPPER" = "true" ]; then
             chmod +x gradlew
             ./gradlew build --no-daemon
           else
